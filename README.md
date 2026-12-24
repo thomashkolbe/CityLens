@@ -4,7 +4,7 @@ A browser-based 3D viewer for CityGML 1.0 / 2.0 / 3.0 files (LOD 0–4), built w
 the browser and never uploaded; the public site only counts page views (Cloudflare Web Analytics, no cookies).
 
 **Try it online: [ozdemiroguzhan.github.io/CityLens](https://ozdemiroguzhan.github.io/CityLens/)**. Pick a sample on
-the start screen, or drop in your own `.gml` file.
+the start screen, or drop in your own `.gml` file or ZIP archive.
 
 ![CityLens showing the FZK-Haus sample cut open by a section plane, with the object tree and file overview](docs/screenshot.png)
 
@@ -16,7 +16,8 @@ node --test test/*.test.mjs  # unit tests
 ```
 
 ## Features
-- **Open** files with *Open…*, drag & drop or the bundled samples (`?sample=<file name>` opens one directly).
+- **Open** files with *Open…*, drag & drop or the bundled samples (`?sample=<file name>` opens one directly). ZIP
+  archives can contain multiple CityGML files and textures in subfolders; entries are read only when needed.
 - **Semantic colours** (roof, wall, floor, door, window …), or the file's own **textures and materials**, with a
   picker when it has several appearance themes.
 - **Geographic CRSs** (latitude / longitude, e.g. PLATEAU) are drawn in metres, so neighbouring tiles line up.
@@ -47,6 +48,7 @@ or a year, EN 17037 and DIN 5034-1 checks, solar gain and the daylight factor. O
 | Path | What it does |
 |---|---|
 | `src/parser.js` | CityGML parser and triangulation into LOD / class buckets |
+| `src/zip-archive.js`, `src/file-paths.js` | Lazy ZIP entry reading and archive-relative paths |
 | `src/appearance.js`, `src/atlas.js` | Textures, materials, texture coordinates; texture atlas pages |
 | `src/geographic.js` | Latitude / longitude to local metres |
 | `src/viewer.js` | Three.js scene, picking, highlighting, clipping |

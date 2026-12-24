@@ -4,6 +4,8 @@ import { styleFor, LOD_LABELS } from './colors.js';
 import { renderMarkdown } from './markdown.js';
 import { icon, fillIcons } from './icons.js';
 import { createNavCube } from './navcube.js';
+import { readZipEntries, archiveTextureSource } from './zip-archive.js';
+import { GML_EXT, IMAGE_EXT, ZIP_EXT, joinPath, dirOf, isAbsoluteUrl } from './file-paths.js';
 import sourcesMd from '/samples/SOURCES.md?raw';
 import apacheLicenseUrl from '/samples/LICENSE-Apache-2.0.txt?url';
 
@@ -49,23 +51,7 @@ let modelSeq = 0;
 
 // ---------------------------------------------------------------- loading
 
-const GML_EXT = /\.(gml|xml|citygml)$/i;
-const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|avif|tiff?)$/i;
 const TEXTURE_CONCURRENCY = 16;
-
-/** Resolves `uri` against directory path `dir` ('a/b/'), folding './' and '../'. No leading slash. */
-function joinPath(dir, uri) {
-  let u = uri.replace(/\\/g, '/');
-  try { u = decodeURIComponent(u); } catch { /* a literal '%': keep as written */ }
-  const parts = [];
-  for (const seg of (u.startsWith('/') ? u : dir + u).split('/')) {
-    if (seg === '..') parts.pop();
-    else if (seg && seg !== '.') parts.push(seg);
-  }
-  return parts.join('/');
-}
-const dirOf = (path) => path.slice(0, path.lastIndexOf('/') + 1);
-const isAbsoluteUrl = (uri) => /^(https?:|data:|blob:)/i.test(uri);
 
 function addAsset({ file, path }) {
   const key = path.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
@@ -103,7 +89,7 @@ function imageSource(source) {
  * Decodes the model's texture images that aren't loaded yet and turns them into textures (atlas pages for the many
  * small photos of city models); true if any new one arrived.
  */
-async function loadTextures(model) {
+async function loadTextures(model, resolve = imageSource(model.source)) {
   const sds = model.appearance?.surfaceData || [];
   // One decode per image: surface data often share an image.
   const jobs = new Map();
@@ -114,7 +100,6 @@ async function loadTextures(model) {
     jobs.get(sd.image).push(sd);
   }
   if (!jobs.size) return false;
-  const resolve = imageSource(model.source);
   const lists = [...jobs.values()];
   const total = lists.length;
   let next = 0, done = 0, loaded = 0, shown = 0;
@@ -193,7 +178,7 @@ async function retryMissingTextures() {
   if (!state.selection) renderProps();
 }
 
-async function loadText(text, fileName, source = { kind: 'file', path: fileName }) {
+async function loadText(text, fileName, source = { kind: 'file', path: fileName }, textureSource = imageSource(source)) {
   showLoading(`Parsing ${fileName}…`);
   await new Promise((r) => setTimeout(r, 30)); // let the overlay paint
   try {
@@ -235,7 +220,7 @@ async function loadText(text, fileName, source = { kind: 'file', path: fileName 
         $('chk-tex').checked = true;
       }
       viewer.applyAppearance(model, themeIndexFor(model)); // materials show at once, textures once loaded
-      if (await loadTextures(model)) viewer.applyAppearance(model, themeIndexFor(model));
+      if (await loadTextures(model, textureSource)) viewer.applyAppearance(model, themeIndexFor(model));
     }
     for (const r of model.roots) state.expanded.add(`${model.id}:${r}`);
 
@@ -267,11 +252,30 @@ function applyLodDefaults(model) {
 
 /** entries: [{ file, path }], path relative to what was opened or dropped. Images become texture sources. */
 async function loadFiles(entries) {
-  const images = entries.filter((e) => IMAGE_EXT.test(e.file.name) && !GML_EXT.test(e.file.name));
-  const gmls = entries.filter((e) => !images.includes(e));
+  const local = entries.filter((e) => !ZIP_EXT.test(e.file.name));
+  const images = local.filter((e) => IMAGE_EXT.test(e.file.name) && !GML_EXT.test(e.file.name));
+  const gmls = local.filter((e) => !images.includes(e));
   for (const e of images) addAsset(e);
   for (const e of gmls) await loadText(await e.file.text(), e.file.name, { kind: 'file', path: e.path });
   if (images.length && !gmls.length) await retryMissingTextures();
+
+  for (const archive of entries.filter((e) => ZIP_EXT.test(e.file.name))) {
+    showLoading(`Reading ${archive.file.name}…`);
+    try {
+      const zipped = await readZipEntries(archive.file);
+      const models = zipped.filter((e) => GML_EXT.test(e.file.name));
+      for (const entry of models) {
+        const source = { kind: 'zip', path: entry.path };
+        const textureSource = archiveTextureSource(zipped, entry.path);
+        await loadText(await entry.file.text(), entry.file.name, source, textureSource);
+      }
+    } catch (err) {
+      console.error(err);
+      alert(`Could not read ${archive.file.name}:\n${err.message}`);
+    } finally {
+      hideLoading();
+    }
+  }
 }
 
 /** Files of a drop, walking into dropped folders (textures usually sit in a sub-folder next to the GML). */
@@ -1016,8 +1020,9 @@ function appearanceRows(m) {
     app.themes.length > 1 && ['Themes', app.themes.map((t) => t || '(no theme)').join(', ')],
     dropped && ['Textures', 'Switched off after the graphics card ran out of memory. Open the file again to load them.'],
     missing.length && ['Missing textures', h('span', { title: missing.join('\n') },
-      `${missing.length.toLocaleString()} of ${images.size.toLocaleString()}. ${m.source.kind === 'file'
-        ? 'Open the images together with the file, or drop its whole folder.' : 'Not found next to the sample.'}`)],
+      `${missing.length.toLocaleString()} of ${images.size.toLocaleString()}. ${m.source.kind === 'file' || m.source.kind === 'zip'
+        ? 'Open the images together with the file, drop its whole folder, or include them in a ZIP archive.'
+        : 'Not found next to the sample.'}`)],
   ];
 }
 

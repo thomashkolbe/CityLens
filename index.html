@@ -26,8 +26,8 @@
       <span class="brand-sub">CityGML Viewer</span>
     </div>
     <div class="tool-group">
-      <label class="btn primary" title="Open CityGML files (.gml, .xml), with their texture images if they have any">
-        <input id="file-input" type="file" accept=".gml,.xml,.citygml,.png,.jpg,.jpeg,.gif,.webp,.bmp,.tif,.tiff" multiple hidden />
+      <label class="btn primary" title="Open CityGML files (.gml, .xml, .citygml), ZIP archives, or texture images">
+        <input id="file-input" type="file" accept=".gml,.xml,.citygml,.zip,.png,.jpg,.jpeg,.gif,.webp,.bmp,.tif,.tiff,.avif" multiple hidden />
         Open…
       </label>
       <select id="sample-select" class="btn" title="Load a sample from the GMLs folder" hidden>
@@ -82,7 +82,7 @@
           <p class="muted">CityGML 1.0, 2.0 and 3.0 · LOD 0–4 · files are read in your browser and never uploaded</p>
           <div class="empty-actions">
             <button class="btn primary big" id="empty-open">Open files…</button>
-            <span class="muted">or drop <code>.gml</code> files here</span>
+            <span class="muted">or drop <code>.gml</code>/<code>.zip</code> files or folders here</span>
           </div>
           <div class="featured" id="featured" hidden>
             <h2>Or start with a sample</h2>

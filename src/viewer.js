@@ -240,7 +240,7 @@ export class Viewer {
 
   /** Decodes an image ({ file } or { url }) into an ImageBitmap with row 0 at the bottom, as textures want it. */
   async decodeImage(src) {
-    let blob = src.file;
+    let blob = typeof src.file === 'function' ? await src.file() : src.file;
     if (!blob) {
       const res = await fetch(src.url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
