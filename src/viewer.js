@@ -114,6 +114,15 @@ export class Viewer {
     const d = this.camera.position.distanceTo(this.controls.target);
     this.scene.fog.near = d;
     this.scene.fog.far = d + (this.basemap?.half ?? this.gridHalf);
+    // fitTo() tightens the frustum to the fitted distance; when the camera moves farther away
+    // (zooming out after a double-click into a small object) the far plane must grow with it or
+    // the rest of the model and the basemap get clipped. It only grows, so a tight fit keeps its
+    // depth precision while zoomed in.
+    const far = d * 100;
+    if (far > this.camera.far) {
+      this.camera.far = far;
+      this.camera.updateProjectionMatrix();
+    }
   }
 
   resize() {
