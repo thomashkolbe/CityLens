@@ -928,15 +928,15 @@ function renderProps() {
   div.append(table('General', rows));
 
   if (o.attributes.length) div.append(table('Attributes', o.attributes.map((a) => [a.name, a.value])));
-  // ADE data blocks, one table each; numbered when a type repeats, folded when there are many.
+  // Keep repeated data blocks separate; generic sets start collapsed to keep long property lists manageable.
   const seen = new Map();
-  const many = o.attributeGroups.length > 3;
   for (const g of o.attributeGroups) {
     const total = o.attributeGroups.filter((x) => x.title === g.title).length;
     const n = (seen.get(g.title) || 0) + 1;
     seen.set(g.title, n);
     const title = total > 1 ? `${g.title} ${n}` : g.title;
-    div.append(table(title, g.attributes.length ? g.attributes.map((a) => [a.name, a.value]) : [['', '–']], !many));
+    const rows = g.attributes.length ? g.attributes.map((a) => [a.name, a.value]) : [['', '–']];
+    div.append(table(title, rows, !g.collapsed));
   }
 
   const rel = [];

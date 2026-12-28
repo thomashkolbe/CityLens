@@ -11,14 +11,28 @@ const NON_OBJECT_TAGS = new Set([
   'Appearance', 'Envelope',
   // CityGML 3.0 data types that sit inside property elements like features do.
   'StringAttribute', 'IntAttribute', 'DoubleAttribute', 'DateAttribute', 'UriAttribute',
-  'MeasureAttribute', 'CodeAttribute', 'GenericAttributeSet', 'Height', 'CityObjectRelation',
+  'BooleanAttribute', 'MeasureAttribute', 'CodeAttribute', 'GenericAttributeSet', 'Height', 'CityObjectRelation',
   'Occupancy', 'ConstructionEvent', 'Elevation', 'RoomHeight', 'QualifiedArea', 'QualifiedVolume',
   'Dimensions',
 ]);
 const GENERIC_ATTR_TAGS = new Set([
   'stringAttribute', 'intAttribute', 'doubleAttribute', 'dateAttribute',
-  'uriAttribute', 'measureAttribute', 'genericAttribute',
+  'uriAttribute', 'booleanAttribute', 'measureAttribute', 'genericAttribute',
 ]);
+const ADDRESS_FIELDS = {
+  CountryName: 'Country',
+  LocalityName: 'Locality',
+  ThoroughfareName: 'Street',
+  ThoroughfareNumber: 'House number',
+  PostalCodeNumber: 'Postal code',
+};
+const ADDRESS_NAME_FIELDS = {
+  Country: 'Country',
+  Locality: 'Locality',
+  Thoroughfare: 'Street',
+  AdministrativeArea: 'Administrative area',
+  Premise: 'Premise',
+};
 
 const isGml = (el) => /opengis\.net\/gml/.test(el.namespaceURI || '');
 const isUpper = (s) => s.charCodeAt(0) >= 65 && s.charCodeAt(0) <= 90;
@@ -40,6 +54,15 @@ function isForeignDataType(el) {
   return isUpper(el.localName) && !!ns && !/opengis\.net\/(citygml|gml)/i.test(ns) && !gmlId(el);
 }
 
+function isAttributeDataType(el) {
+  return isUpper(el.localName) && !isGml(el) && !gmlId(el)
+    && (NON_OBJECT_TAGS.has(el.localName) || isForeignDataType(el));
+}
+
+function isGenericAttributeSet(el) {
+  return el?.localName === 'GenericAttributeSet' || el?.localName === 'genericAttributeSet';
+}
+
 function isCityObject(el) {
   const ln = el.localName;
   if (!isUpper(ln) || NON_OBJECT_TAGS.has(ln) || isGml(el) || isForeignDataType(el)) return false;
@@ -54,20 +77,68 @@ function childText(el) {
   return (el.textContent || '').trim();
 }
 
+function addressFieldName(el, ancestors) {
+  if (ADDRESS_FIELDS[el.localName]) return ADDRESS_FIELDS[el.localName];
+
+  const parent = ancestors.at(-1);
+  if (el.localName === 'NameElement') {
+    return ADDRESS_NAME_FIELDS[parent] || 'Name';
+  }
+  if (el.localName === 'Number' && parent === 'Thoroughfare') return 'House number';
+  if (el.localName === 'Identifier' && parent === 'PostCode') return 'Postal code';
+  return el.localName.replace(/([a-z])([A-Z])/g, '$1 $2');
+}
+
+function readAddress(property, obj) {
+  for (const address of property.children) {
+    if (address.localName !== 'Address') continue;
+    const wrappers = [];
+    (function findXalAddress(el) {
+      for (const child of el.children) {
+        if (child.localName.toLowerCase() === 'xaladdress') wrappers.push(child);
+        else findXalAddress(child);
+      }
+    })(address);
+
+    for (const wrapper of wrappers) {
+      const attributes = [];
+      (function collect(el, ancestors) {
+        for (const child of el.children) {
+          if (isGml(child)) continue;
+          if (child.children.length) collect(child, [...ancestors, child.localName]);
+          else {
+            const value = childText(child);
+            if (value) attributes.push({ name: addressFieldName(child, ancestors), value });
+          }
+        }
+      })(wrapper, []);
+      if (attributes.length) obj.attributeGroups.push({ title: 'Address', attributes });
+    }
+  }
+}
+
 /** Collects the simple, non-geometric properties that sit directly under a city object. */
 function readAttributes(el, obj) {
   for (const c of el.children) {
     const ln = c.localName;
     if (isGml(c)) {
-      if (ln === 'name') obj.name = obj.name ? obj.name + ', ' + childText(c) : childText(c);
-      else if (ln === 'description') obj.attributes.push({ name: 'description', value: childText(c) });
+      if (ln === 'name') {
+        const value = childText(c);
+        if (value) {
+          obj.name = obj.name ? obj.name + ', ' + value : value;
+          obj.attributes.push({ name: 'name', value });
+        }
+      } else if (ln === 'description') obj.attributes.push({ name: 'description', value: childText(c) });
       continue;
     }
-    if (GENERIC_ATTR_TAGS.has(ln)) {
-      readGenericAttribute(c, obj.attributes, '');
+    if (ln === 'address') {
+      readAddress(c, obj);
+    } else if (GENERIC_ATTR_TAGS.has(ln)) {
+      const set = c.firstElementChild && isGenericAttributeSet(c.firstElementChild) ? c.firstElementChild : null;
+      if (set) obj.attributeGroups.push(readGenericAttributeSet(set));
+      else readGenericAttribute(c, obj.attributes, '');
     } else if (ln === 'genericAttributeSet') {
-      const setName = c.getAttribute('name') || 'set';
-      for (const a of c.children) readGenericAttribute(a, obj.attributes, setName + '.');
+      obj.attributeGroups.push(readGenericAttributeSet(c));
     } else if (ln === 'groupMember') {
       const href = c.getAttributeNS(XLINK, 'href');
       if (href) obj.members.push(href.replace(/^#/, ''));
@@ -82,9 +153,9 @@ function readAttributes(el, obj) {
       const refs = f.highReference && f.lowReference
         ? ` (${childText(f.lowReference)} → ${childText(f.highReference)})` : '';
       obj.attributes.push({ name: 'height' + refs, value: `${childText(f.value)}${uom ? ' ' + uom : ''}` });
-    } else if (c.firstElementChild && isForeignDataType(c.firstElementChild)) {
-      // ADE data: <ade:someAttribute><ade:SomeAttribute><ade:value>… becomes a group of attributes.
-      for (const d of c.children) if (isForeignDataType(d)) obj.attributeGroups.push(readDataType(d));
+    } else if (c.children.length && isAttributeDataType(c.firstElementChild)) {
+      // CityGML and ADE data types: keep their values, including repeated areas and references.
+      for (const d of c.children) if (isAttributeDataType(d)) obj.attributeGroups.push(readDataType(d));
     } else if (c.children.length === 0) {
       const v = childText(c);
       if (!v) continue;
@@ -106,32 +177,55 @@ function readDataType(el) {
       } else if (c.children.length) {
         collect(c, path + ln + '.');
       } else {
-        const v = childText(c) || c.getAttributeNS(XLINK, 'href') || '';
+        const href = c.getAttributeNS(XLINK, 'href');
+        const v = childText(c) || href || '';
         if (!v) continue;
         const uom = (c.getAttribute('uom') || '').replace(/^#/, '');
-        group.attributes.push({ name: path + ln, value: uom ? `${v} ${uom}` : v });
+        group.attributes.push({ name: path + ln, value: uom ? `${v} ${uom}` : v, ...(href ? { href } : {}) });
       }
     }
   })(el, '');
   return group;
 }
 
+function readGenericAttributeSet(el) {
+  const title = childText([...el.children].find((c) => c.localName === 'name')) || 'set';
+  const group = { title, attributes: [], collapsed: true };
+  for (const property of el.children) {
+    if (property.localName !== 'genericAttribute') continue;
+    const attribute = property.firstElementChild;
+    if (attribute) readGenericAttribute(attribute, group.attributes, '');
+  }
+  return group;
+}
+
 function readGenericAttribute(el, out, prefix) {
   if (el.localName === 'genericAttribute') {
-    // CityGML 3.0: <gen:genericAttribute><gen:StringAttribute><gen:name/><gen:value/>
+    // CityGML 3.0: <gen:genericAttribute><gen:MeasureAttribute><gen:name/><gen:value/>
     const inner = el.firstElementChild;
     if (!inner) return;
-    let name = '', value = '';
+    let name = '', value = '', uom = '', href = '';
     for (const c of inner.children) {
       if (c.localName === 'name') name = childText(c);
-      else if (c.localName === 'value') value = childText(c);
+      else if (c.localName === 'value') {
+        value = childText(c) || c.getAttributeNS(XLINK, 'href') || '';
+        uom = (c.getAttribute('uom') || '').replace(/^#/, '');
+        href = c.getAttributeNS(XLINK, 'href') || '';
+      }
     }
-    out.push({ name: prefix + name, value });
+    out.push({ name: prefix + name, value: uom ? `${value} ${uom}` : value, ...(href ? { href } : {}) });
     return;
   }
-  let value = '';
-  for (const c of el.children) if (c.localName === 'value') value = childText(c);
-  out.push({ name: prefix + (el.getAttribute('name') || el.localName), value });
+  let name = el.getAttribute('name') || '', value = '', uom = '', href = '';
+  for (const c of el.children) {
+    if (c.localName === 'name') name = childText(c);
+    else if (c.localName === 'value') {
+      value = childText(c) || c.getAttributeNS(XLINK, 'href') || '';
+      uom = (c.getAttribute('uom') || '').replace(/^#/, '');
+      href = c.getAttributeNS(XLINK, 'href') || '';
+    }
+  }
+  out.push({ name: prefix + (name || el.localName), value: uom ? `${value} ${uom}` : value, ...(href ? { href } : {}) });
 }
 
 function srsDimOf(el, fallback) {
