@@ -269,10 +269,10 @@ export class Viewer {
    * Turns the decoded images of a model's surface data (sd.bitmap, set by the loader) into textures. Images used
    * only inside their own bounds go onto shared atlas pages (sd.atlas); repeating or larger ones get a texture each.
    */
-  buildTextures(model) {
+  async buildTextures(model, onProgress = () => {}) {
     const sds = model.appearance?.surfaceData || [];
     const fresh = sds.filter((sd) => sd.bitmap && !sd.texture);
-    if (!fresh.length) return;
+    if (!fresh.length) { onProgress(1); return; }
     // Range of each surface data's texture coordinates over every theme.
     const lo = new Map(), hi = new Map();
     for (const b of model.buckets) {
@@ -298,7 +298,7 @@ export class Viewer {
     const bitmaps = [...new Set(atlased.map((sd) => sd.bitmap))];
     // A handful of photos isn't worth a page; draw calls only add up for many.
     if (bitmaps.length >= 8) {
-      const { pages, tiles } = packAtlas(bitmaps, size);
+      const { pages, tiles } = await packAtlas(bitmaps, size, onProgress);
       model.atlasPages ||= [];
       const first = model.atlasPages.length;
       for (const c of pages) {
@@ -323,6 +323,7 @@ export class Viewer {
       sd.texture = byWrap.get(key);
     }
     for (const sd of fresh) delete sd.bitmap;
+    onProgress(1);
   }
 
   /**

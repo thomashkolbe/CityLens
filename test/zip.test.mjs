@@ -13,13 +13,18 @@ test('ZIP entries preserve subfolders and read GML and textures on demand', asyn
   zip.file('empty/', '');
   const data = await zip.generateAsync({ type: 'uint8array' });
 
-  const entries = await readZipEntries(new File([data], 'test.zip'));
+  const archiveProgress = [];
+  const entries = await readZipEntries(new File([data], 'test.zip'), (value) => archiveProgress.push(value));
+  assert.equal(archiveProgress[0], 0);
+  assert.equal(archiveProgress.at(-1), 1);
   assert.deepEqual(entries.map((entry) => entry.path), [
     'models/building.gml',
     'models/nested/texture.png',
     'appearance/other.jpg',
   ]);
-  assert.equal(await entries[0].file.text(), '<CityModel />');
+  const entryProgress = [];
+  assert.equal(await entries[0].file.text((value) => entryProgress.push(value)), '<CityModel />');
+  assert.equal(entryProgress.at(-1), 1);
   assert.equal(joinPath(dirOf('models/building.gml'), '../appearance/other.jpg'), 'appearance/other.jpg');
   assert.equal(joinPath('models/nested/', 'texture.png'), 'models/nested/texture.png');
 

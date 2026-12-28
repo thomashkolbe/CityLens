@@ -18,6 +18,7 @@ node --test test/*.test.mjs  # unit tests
 ## Features
 - **Open** files with *Open…*, drag & drop or the bundled samples (`?sample=<file name>` opens one directly). ZIP
   archives can contain multiple CityGML files and textures in subfolders; entries are read only when needed.
+- **Progress** percentages while reading files and archives, parsing CityGML, loading textures and packing texture atlases.
 - **Semantic colours** (roof, wall, floor, door, window …), or the file's own **textures and materials**, with a
   picker when it has several appearance themes.
 - **Geographic CRSs** (latitude / longitude, e.g. PLATEAU) are drawn in metres, so neighbouring tiles line up.

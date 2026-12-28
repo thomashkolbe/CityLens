@@ -10,7 +10,7 @@ const PAGE_BUDGET = 4; // pages' worth of pixels before photos are scaled down t
  * Returns { pages: HTMLCanvasElement[], tiles: Map(bitmap → { page, u0, v0, su, sv }) }, with u0/v0/su/sv in page
  * texture coordinates (row 0 of a page is v = 0, so the page texture is uploaded without flipping).
  */
-export function packAtlas(bitmaps, size) {
+export async function packAtlas(bitmaps, size, onProgress = () => {}) {
   const maxSide = size / 4;
   let area = 0;
   for (const b of bitmaps) area += (Math.min(b.width, maxSide) + 2 * PAD) * (Math.min(b.height, maxSide) + 2 * PAD);
@@ -33,7 +33,8 @@ export function packAtlas(bitmaps, size) {
     x = y = shelf = 0;
   };
   newPage();
-  for (const it of items) {
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
     const w = it.w + 2 * PAD, h = it.h + 2 * PAD;
     if (x + w > size) { x = 0; y += shelf; shelf = 0; }
     if (y + h > size) newPage();
@@ -44,6 +45,10 @@ export function packAtlas(bitmaps, size) {
     tiles.set(it.bitmap, { page: pages.length - 1, u0: px / size, v0: py / size, su: it.w / size, sv: it.h / size });
     x += w;
     shelf = Math.max(shelf, h);
+    if ((i + 1) % 32 === 0 || i + 1 === items.length) {
+      onProgress((i + 1) / items.length);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
   }
   return { pages, tiles };
 }

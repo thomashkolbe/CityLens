@@ -1,5 +1,5 @@
 import { Viewer } from './viewer.js';
-import { parseCityGML } from './parser.js';
+import { parseCityGMLAsync } from './parser.js';
 import { styleFor, LOD_LABELS } from './colors.js';
 import { renderMarkdown } from './markdown.js';
 import { icon, fillIcons } from './icons.js';
@@ -54,6 +54,52 @@ let modelSeq = 0;
 
 const TEXTURE_CONCURRENCY = 16;
 
+async function readTextStream(stream, total, onProgress) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  const chunks = [];
+  let loaded = 0;
+  onProgress(0);
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    loaded += value.byteLength;
+    chunks.push(decoder.decode(value, { stream: true }));
+    if (total > 0) onProgress(Math.min(loaded / total, 1));
+  }
+  chunks.push(decoder.decode());
+  onProgress(1);
+  return chunks.join('');
+}
+
+async function readFileText(file, onProgress) {
+  if (file.stream) return readTextStream(file.stream(), file.size, onProgress);
+  const text = await file.text();
+  onProgress(1);
+  return text;
+}
+
+async function readResponseText(response, onProgress) {
+  if (!response.body?.getReader) {
+    const text = await response.text();
+    onProgress(1);
+    return text;
+  }
+  const total = Number(response.headers.get('content-length')) || 0;
+  return readTextStream(response.body, total, onProgress);
+}
+
+function progressReporter(label) {
+  let lastUpdate = -Infinity;
+  return (progress) => {
+    const now = performance.now();
+    if (progress === 0 || progress >= 1 || now - lastUpdate >= 100) {
+      showLoading(label, progress);
+      lastUpdate = now;
+    }
+  };
+}
+
 function addAsset({ file, path }) {
   const key = path.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
   state.assets.byPath.set(key, file);
@@ -103,7 +149,7 @@ async function loadTextures(model, resolve = imageSource(model.source)) {
   if (!jobs.size) return false;
   const lists = [...jobs.values()];
   const total = lists.length;
-  let next = 0, done = 0, loaded = 0, shown = 0;
+  let next = 0, done = 0, loaded = 0, shown = -Infinity;
   async function worker() {
     while (next < total) {
       const list = lists[next++];
@@ -123,15 +169,19 @@ async function loadTextures(model, resolve = imageSource(model.source)) {
         if (bitmap) { sd.bitmap = bitmap; sd.width = bitmap.width; sd.height = bitmap.height; }
       }
       done++;
-      if (performance.now() - shown > 100) { shown = performance.now(); showLoading(`Loading textures… ${done.toLocaleString()} / ${total.toLocaleString()}`); }
+      const now = performance.now();
+      if (done === total || now - shown > 100) {
+        shown = now;
+        showLoading(`Loading textures… ${done.toLocaleString()} / ${total.toLocaleString()}`, done / total);
+      }
     }
   }
-  showLoading(`Loading textures… 0 / ${total.toLocaleString()}`);
+  showLoading(`Loading textures… 0 / ${total.toLocaleString()}`, 0);
   await Promise.all(Array.from({ length: Math.min(TEXTURE_CONCURRENCY, total) }, worker));
   if (loaded) {
-    showLoading('Packing textures…');
+    showLoading('Packing textures…', 0);
     await new Promise((r) => setTimeout(r, 30));
-    viewer.buildTextures(model);
+    await viewer.buildTextures(model, progressReporter('Packing textures…'));
   }
   return loaded > 0;
 }
@@ -180,11 +230,16 @@ async function retryMissingTextures() {
 }
 
 async function loadText(text, fileName, source = { kind: 'file', path: fileName }, textureSource = imageSource(source)) {
-  showLoading(`Parsing ${fileName}…`);
+  const label = `Parsing ${fileName}…`;
+  showLoading(label, 0);
   await new Promise((r) => setTimeout(r, 30)); // let the overlay paint
   try {
     const t0 = performance.now();
-    const model = parseCityGML(text, fileName, { geoFrame: state.geoFrame });
+    const model = await parseCityGMLAsync(text, fileName, {
+      geoFrame: state.geoFrame,
+      onProgress: progressReporter(label),
+    });
+    showLoading(label, 1);
     if (model.geo) state.geoFrame ||= model.geo.frame;
     model.id = ++modelSeq;
     model.source = source;
@@ -257,18 +312,32 @@ async function loadFiles(entries) {
   const images = local.filter((e) => IMAGE_EXT.test(e.file.name) && !GML_EXT.test(e.file.name));
   const gmls = local.filter((e) => !images.includes(e));
   for (const e of images) addAsset(e);
-  for (const e of gmls) await loadText(await e.file.text(), e.file.name, { kind: 'file', path: e.path });
+  for (const e of gmls) {
+    const label = `Loading ${e.file.name}…`;
+    try {
+      const text = await readFileText(e.file, progressReporter(label));
+      await loadText(text, e.file.name, { kind: 'file', path: e.path });
+    } catch (err) {
+      console.error(err);
+      hideLoading();
+      alert(`Could not read ${e.file.name}:\n${err.message}`);
+    }
+  }
   if (images.length && !gmls.length) await retryMissingTextures();
 
   for (const archive of entries.filter((e) => ZIP_EXT.test(e.file.name))) {
-    showLoading(`Reading ${archive.file.name}…`);
+    const label = `Reading ${archive.file.name}…`;
+    showLoading(label, 0);
     try {
-      const zipped = await readZipEntries(archive.file);
+      const zipped = await readZipEntries(archive.file, progressReporter(label));
       const models = zipped.filter((e) => GML_EXT.test(e.file.name));
       for (const entry of models) {
         const source = { kind: 'zip', path: entry.path };
         const textureSource = archiveTextureSource(zipped, entry.path);
-        await loadText(await entry.file.text(), entry.file.name, source, textureSource);
+        const entryLabel = `Loading ${entry.file.name}…`;
+        showLoading(entryLabel, 0);
+        const text = await entry.file.text(progressReporter(entryLabel));
+        await loadText(text, entry.file.name, source, textureSource);
       }
     } catch (err) {
       console.error(err);
@@ -302,8 +371,25 @@ async function droppedFiles(dt) {
   return out;
 }
 
-function showLoading(text) {
+function showLoading(text, progress = null) {
   $('loading-text').textContent = text;
+  const track = $('loading-progress');
+  const fill = $('loading-progress-fill');
+  const percent = $('loading-percent');
+  if (progress == null) {
+    track.classList.add('indeterminate');
+    track.removeAttribute('aria-valuenow');
+    track.removeAttribute('aria-valuetext');
+    fill.style.width = '35%';
+    percent.textContent = '';
+  } else {
+    const value = Math.round(Math.max(0, Math.min(progress, 1)) * 100);
+    track.classList.remove('indeterminate');
+    track.setAttribute('aria-valuenow', String(value));
+    track.setAttribute('aria-valuetext', `${value}%`);
+    fill.style.width = `${value}%`;
+    percent.textContent = `${value}%`;
+  }
   $('loading').hidden = false;
 }
 function hideLoading() { $('loading').hidden = true; }
@@ -1204,12 +1290,13 @@ sampleSelect.addEventListener('change', async () => {
 async function loadSamples(list) {
   for (const [path, getUrl] of list) {
     const name = path.split('/').pop();
-    showLoading(`Downloading ${name}…`);
+    const label = `Downloading ${name}…`;
+    showLoading(label, 0);
     let text;
     try {
       const res = await fetch(await getUrl());
       if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`.trim());
-      text = await res.text();
+      text = await readResponseText(res, progressReporter(label));
     } catch (err) {
       console.error(err);
       hideLoading();

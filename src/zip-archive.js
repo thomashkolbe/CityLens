@@ -5,8 +5,35 @@ import { GML_EXT, IMAGE_EXT, joinPath, dirOf, isAbsoluteUrl } from './file-paths
  * Read supported ZIP entries with their archive paths and lazy readers. Image
  * entries are not decompressed until the caller asks for them.
  */
-export async function readZipEntries(file) {
-  const zip = await JSZip.loadAsync(file);
+async function readFileBytes(file, onProgress) {
+  if (!file.stream) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    onProgress(1);
+    return bytes;
+  }
+  const reader = file.stream().getReader();
+  const chunks = [];
+  let loaded = 0;
+  onProgress(0);
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    if (file.size > 0) onProgress(Math.min(loaded / file.size, 1));
+  }
+  const bytes = new Uint8Array(loaded);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  onProgress(1);
+  return bytes;
+}
+
+export async function readZipEntries(file, onProgress = () => {}) {
+  const zip = await JSZip.loadAsync(await readFileBytes(file, onProgress));
   const entries = [];
 
   for (const entry of Object.values(zip.files)) {
@@ -17,9 +44,10 @@ export async function readZipEntries(file) {
       path,
       file: {
         name: path.split('/').pop(),
-        text: () => entry.async('string'),
+        text: (progress = () => {}) => entry.async('string', ({ percent }) => progress(percent / 100)),
       },
-      load: () => entry.async('uint8array').then((data) => new Blob([data])),
+      load: (progress = () => {}) =>
+        entry.async('uint8array', ({ percent }) => progress(percent / 100)).then((data) => new Blob([data])),
     });
   }
 

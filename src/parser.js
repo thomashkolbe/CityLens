@@ -370,11 +370,14 @@ class Bucket {
  * options.geoFrame: the local frame of earlier files in a geographic CRS, so tiles of one area line up; the first
  * such file sets one up around its first point (returned as model.geo.frame).
  */
-export function parseCityGML(text, fileName = 'file.gml', options = {}) {
+function* parseCityGMLSteps(text, fileName = 'file.gml', options = {}) {
+  yield 0.02;
   const doc = new DOMParser().parseFromString(text, 'application/xml');
   const perr = doc.getElementsByTagName('parsererror')[0];
   if (perr) throw new Error('XML parse error: ' + perr.textContent.slice(0, 300));
   const root = doc.documentElement;
+  const totalElements = Math.max(1, doc.getElementsByTagName('*').length);
+  yield 0.05;
 
   const objects = [];
   const polygons = [];
@@ -415,6 +418,7 @@ export function parseCityGML(text, fileName = 'file.gml', options = {}) {
 
   const appearance = readAppearances(doc, byId);
   const themeCount = appearance?.themes.length || 0;
+  yield 0.1;
 
   function bucketFor(lod, category) {
     const key = lod + '|' + category;
@@ -511,7 +515,7 @@ export function parseCityGML(text, fileName = 'file.gml', options = {}) {
    * ImplicitGeometry: a template geometry (inline or xlinked, shared between instances) placed by
    * transformationMatrix (4×4, row-major) and then shifted by referencePoint.
    */
-  function addImplicit(el, ctx) {
+  function* addImplicit(el, ctx) {
     let template = null, matrix = null, ref = [0, 0, 0];
     for (const c of el.children) {
       const ln = c.localName;
@@ -529,10 +533,13 @@ export function parseCityGML(text, fileName = 'file.gml', options = {}) {
         }
       }
     }
-    if (template) walk(template, { ...ctx, xf: { m: matrix || [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], ref } });
+    if (template) yield* walk(template, { ...ctx, xf: { m: matrix || [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], ref } });
   }
 
-  function walk(el, ctx) {
+  let walkedElements = 0;
+  function* walk(el, ctx) {
+    walkedElements++;
+    if (walkedElements % 1500 === 0) yield 0.1 + 0.75 * Math.min(walkedElements / totalElements, 1);
     const ln = el.localName;
     if (ln === 'Appearance' || ln === 'appearance' || ln === 'appearanceMember') return;
     // CRS definitions and GML metadata can contain foreign upper-case elements that aren't features.
@@ -548,7 +555,7 @@ export function parseCityGML(text, fileName = 'file.gml', options = {}) {
       if (id && appearance.targetIds.has(id)) ctx = { ...ctx, tgt: [id, ...(ctx.tgt || [])] };
     }
     if (ln === 'ImplicitGeometry' && !isGml(el)) {
-      addImplicit(el, ctx);
+      yield* addImplicit(el, ctx);
       return;
     }
 
@@ -581,13 +588,15 @@ export function parseCityGML(text, fileName = 'file.gml', options = {}) {
       }
     }
 
-    for (const c of el.children) walk(c, ctx);
+    for (const c of el.children) yield* walk(c, ctx);
   }
 
-  walk(root, { obj: -1, lod: null, groupGeom: false, xf: null });
+  yield* walk(root, { obj: -1, lod: null, groupGeom: false, xf: null });
+  yield 0.85;
   if (!srsName) srsName = root.querySelector('[srsName]')?.getAttribute('srsName') || null;
 
   // Roll each object's LODs up to its ancestors so filtering by object works intuitively.
+  let finalized = 0;
   for (let i = objects.length - 1; i >= 0; i--) {
     const o = objects[i];
     if (o.parent >= 0) {
@@ -595,10 +604,16 @@ export function parseCityGML(text, fileName = 'file.gml', options = {}) {
       for (const l of o.lods) p.lods.add(l);
       p.descendantPolygons = (p.descendantPolygons || 0) + (o.descendantPolygons || 0) + o.polygonCount;
     }
+    if (++finalized % 1000 === 0) yield 0.85 + 0.1 * (finalized / objects.length);
   }
 
   const idMap = new Map();
-  for (const o of objects) if (o.id) idMap.set(o.id, o.index);
+  let indexed = 0;
+  for (const o of objects) {
+    if (o.id) idMap.set(o.id, o.index);
+    if (++indexed % 1000 === 0) yield 0.95 + 0.04 * (indexed / objects.length);
+  }
+  yield 0.99;
 
   return {
     fileName,
@@ -615,4 +630,23 @@ export function parseCityGML(text, fileName = 'file.gml', options = {}) {
     geo: geo && frame ? { frame, latFirst: geo.latFirst } : null,
     roots: objects.filter((o) => o.parent < 0).map((o) => o.index),
   };
+}
+
+export function parseCityGML(text, fileName = 'file.gml', options = {}) {
+  const steps = parseCityGMLSteps(text, fileName, options);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+    options.onProgress?.(step.value);
+  }
+}
+
+export async function parseCityGMLAsync(text, fileName = 'file.gml', options = {}) {
+  const steps = parseCityGMLSteps(text, fileName, options);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+    options.onProgress?.(step.value);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
 }
