@@ -1,8 +1,11 @@
 // Three.js scene: owns renderer, camera, materials and the meshes built from parsed models.
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { acceleratedRaycast } from 'three-mesh-bvh';
+import { GenerateMeshBVHWorker } from 'three-mesh-bvh/worker';
 import { styleFor } from './colors.js';
 import { packAtlas } from './atlas.js';
+import { indexTrianglesByObject } from './selection-index.js';
 
 const SKY_TOP = '#d9e1e9';
 const SKY_BOTTOM = '#f0f2f4';
@@ -84,6 +87,9 @@ export class Viewer {
     this.scene.add(this.highlightGroup);
 
     this.raycaster = new THREE.Raycaster();
+    this._pickMaterial = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
+    this._bvhWorker = new GenerateMeshBVHWorker();
+    this._bvhQueue = Promise.resolve();
     this._needsRender = true;
 
     new ResizeObserver(() => this.resize()).observe(container);
@@ -429,8 +435,10 @@ export class Viewer {
     model.group = group;
     model.meshes = [];
     model.band = null;
+    model.disposed = false;
     model.edgeMaterial = this.edgeMaterial.clone();
     model.edgeMaterial.clippingPlanes = this.planesFor(model);
+    indexTrianglesByObject(model);
     for (const b of model.buckets) {
       const n = b.positions.length;
       const pos = new Float32Array(n);
@@ -446,6 +454,24 @@ export class Viewer {
       geom.computeBoundingSphere();
       const mesh = new THREE.Mesh(geom, this.materialFor(model, b.category));
       mesh.userData = { model, bucket: b };
+
+      const pickGeometry = new THREE.BufferGeometry();
+      pickGeometry.setAttribute('position', geom.attributes.position);
+      pickGeometry.boundingBox = geom.boundingBox;
+      pickGeometry.boundingSphere = geom.boundingSphere;
+      const pickMesh = new THREE.Mesh(pickGeometry, this._pickMaterial);
+      pickMesh.raycast = acceleratedRaycast;
+      pickMesh.matrixAutoUpdate = false;
+      pickMesh.userData = { model, bucket: b };
+      this._bvhQueue = this._bvhQueue.then(async () => {
+        if (model.disposed) return;
+        try {
+          const boundsTree = await this._bvhWorker.generate(pickGeometry, { indirect: true });
+          if (!model.disposed) pickGeometry.boundsTree = boundsTree;
+        } catch (error) {
+          console.error(`Could not build a picking index for ${model.fileName}:`, error);
+        }
+      });
 
       const e = new Float32Array(b.edges.length);
       for (let i = 0; i < e.length; i += 3) {
@@ -467,7 +493,7 @@ export class Viewer {
       b.edges = null;
 
       group.add(mesh, lines);
-      model.meshes.push({ mesh, lines, bucket: b });
+      model.meshes.push({ mesh, lines, bucket: b, pickMesh });
     }
     this.scene.add(group);
     this.models.push(model);
@@ -476,9 +502,11 @@ export class Viewer {
 
   removeModel(model) {
     this.scene.remove(model.group);
-    for (const { mesh, lines } of model.meshes) {
+    model.disposed = true;
+    for (const { mesh, lines, pickMesh } of model.meshes) {
       mesh.geometry.dispose();
       lines.geometry.dispose();
+      pickMesh.geometry.dispose();
     }
     for (const [key, m] of this.materials) {
       if (m.userData.model === model) { m.dispose(); this.materials.delete(key); }
@@ -628,21 +656,35 @@ export class Viewer {
       -((clientY - rect.top) / rect.height) * 2 + 1,
     );
     this.raycaster.setFromCamera(ndc, this.camera);
-    const targets = [];
+    const candidates = [];
     for (const model of this.models) {
       if (!model.group.visible) continue;
-      for (const { mesh } of model.meshes) if (mesh.visible) targets.push(mesh);
+      this.raycaster.firstHitOnly = !this.clipEnabled && !model.band;
+      for (const { mesh, pickMesh, bucket } of model.meshes) {
+        if (!mesh.visible) continue;
+        mesh.updateWorldMatrix(true, false);
+        pickMesh.matrixWorld.copy(mesh.matrixWorld);
+        const hits = [];
+        pickMesh.raycast(this.raycaster, hits);
+        let nearest = null;
+        for (const h of hits) {
+          if (this.clipEnabled && h.point.z > this.clipPlane.constant) continue;
+          if (model.band && (h.point.z < model.band.bottom || h.point.z > model.band.top)) continue;
+          if (!nearest || h.distance < nearest.distance) nearest = h;
+        }
+        if (nearest) candidates.push({ model, bucket, hit: nearest });
+      }
     }
-    const hits = this.raycaster.intersectObjects(targets, false);
-    for (const h of hits) {
-      if (this.clipEnabled && h.point.z > this.clipPlane.constant) continue;
-      const { model, bucket } = h.object.userData;
-      if (model.band && (h.point.z < model.band.bottom || h.point.z > model.band.top)) continue;
-      // Report the point in the model's own (unshifted) frame.
-      const faceIndex = bucket.perm ? bucket.perm[h.faceIndex] : h.faceIndex;
-      return { model, bucket, faceIndex, point: h.point.clone().sub(model.group.position) };
-    }
-    return null;
+    candidates.sort((a, b) => a.hit.distance - b.hit.distance);
+    const candidate = candidates[0];
+    if (!candidate) return null;
+    // The picking geometry keeps original triangle order, even when appearance materials reorder the render mesh.
+    return {
+      model: candidate.model,
+      bucket: candidate.bucket,
+      faceIndex: candidate.hit.faceIndex,
+      point: candidate.hit.point.clone().sub(candidate.model.group.position),
+    };
   }
 
   clearHighlight() {
@@ -660,20 +702,32 @@ export class Viewer {
    */
   highlight(model, objectSet, { includeHidden = false } = {}) {
     this.clearHighlight();
-    const out = [];
     const box = new THREE.Box3();
-    for (const { mesh, bucket } of model.meshes) {
-      if (!includeHidden && !mesh.visible) continue;
-      const src = mesh.geometry.attributes.position.array;
-      const to = bucket.triObject;
-      for (let t = 0; t < to.length; t++) {
-        if (!objectSet.has(to[t])) continue;
-        for (let k = 0; k < 9; k++) out.push(src[t * 9 + k]);
+    const { offsets, buckets, triangles } = model.triangleObjectIndex;
+    let triangleCount = 0;
+    for (const object of objectSet) {
+      if (object < 0 || object + 1 >= offsets.length) continue;
+      for (let i = offsets[object]; i < offsets[object + 1]; i++) {
+        const mesh = model.meshes[buckets[i]].mesh;
+        if (!includeHidden && !mesh.visible) continue;
+        triangleCount++;
       }
     }
-    if (!out.length) { this.requestRender(); return box; }
+    if (!triangleCount) { this.requestRender(); return box; }
+    const positions = new Float32Array(triangleCount * 9);
+    let offset = 0;
+    for (const object of objectSet) {
+      if (object < 0 || object + 1 >= offsets.length) continue;
+      for (let i = offsets[object]; i < offsets[object + 1]; i++) {
+        const mesh = model.meshes[buckets[i]].mesh;
+        if (!includeHidden && !mesh.visible) continue;
+        const src = mesh.geometry.attributes.position.array;
+        const start = triangles[i] * 9;
+        for (let k = 0; k < 9; k++) positions[offset++] = src[start + k];
+      }
+    }
     const geom = new THREE.BufferGeometry();
-    geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(out), 3));
+    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geom.computeBoundingBox();
     box.copy(geom.boundingBox);
     const mat = new THREE.MeshBasicMaterial({

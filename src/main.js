@@ -38,6 +38,7 @@ const state = {
   lodVisible: new Map(),
   catVisible: new Map(),
   selection: null, // { model, obj, poly, point }
+  selectionBox: null,
   sideBySide: false,
   storey: null, // active storey key (sortKey or height order, as string) or null for all
   ceilingsHidden: false, // floor mode hid CeilingSurface and should restore it on leaving
@@ -766,6 +767,23 @@ function siblingGroups(model, ids) {
 }
 
 const groupKey = (model, parentKey, type) => `${model.id}:${parentKey}:g:${type}`;
+const TREE_AUTO_EXPAND_LIMIT = 300;
+
+function siblingTypeCounts(model, parent) {
+  model.treeTypeCounts ||= new Map();
+  const key = parent < 0 ? 'root' : parent;
+  let counts = model.treeTypeCounts.get(key);
+  if (!counts) {
+    counts = new Map();
+    const ids = parent < 0 ? model.roots : model.objects[parent].children;
+    for (const id of ids) {
+      const type = model.objects[id].type;
+      counts.set(type, (counts.get(type) || 0) + 1);
+    }
+    model.treeTypeCounts.set(key, counts);
+  }
+  return counts;
+}
 
 function appendChildren(ul, model, ids, parentKey) {
   for (const g of siblingGroups(model, ids)) {
@@ -836,7 +854,7 @@ function renderSearch(tree, q) {
       const hay = [o.id, o.name, o.type, ...o.attributes.map((a) => a.value),
         ...o.attributeGroups.flatMap((g) => g.attributes.map((a) => a.value))].join(' ').toLowerCase();
       if (!hay.includes(q)) continue;
-      ul.append(h('li', {}, h('div', {
+      ul.append(h('li', { 'data-key': `${m.id}:${o.index}` }, h('div', {
         class: 'tree-row' + (state.selection?.model === m && state.selection.obj === o.index ? ' selected' : ''),
         onclick: () => select({ model: m, obj: o.index }, { zoom: true, fromTree: true }),
       },
@@ -851,17 +869,31 @@ function renderSearch(tree, q) {
 }
 
 function revealInTree(model, idx) {
-  // Open every ancestor and the type group (if any) the path runs through at each level.
+  // Avoid expanding a large type group just to reveal a viewport selection.
+  let changed = false;
   let c = idx;
   let p = model.objects[idx].parent;
   for (;;) {
-    state.expanded.add(groupKey(model, p >= 0 ? p : 'root', model.objects[c].type));
+    const counts = siblingTypeCounts(model, p);
+    const type = model.objects[c].type;
+    if (counts.size > 1 && counts.get(type) > 1) {
+      const key = groupKey(model, p >= 0 ? p : 'root', type);
+      if (!state.expanded.has(key) && counts.get(type) <= TREE_AUTO_EXPAND_LIMIT) {
+        state.expanded.add(key);
+        changed = true;
+      }
+    }
     if (p < 0) break;
-    state.expanded.add(`${model.id}:${p}`);
+    const key = `${model.id}:${p}`;
+    if (!state.expanded.has(key)) {
+      state.expanded.add(key);
+      changed = true;
+    }
     c = p; p = model.objects[p].parent;
   }
-  renderTree();
-  const row = $('tree').querySelector(`li[data-key="${model.id}:${idx}"] > .tree-row`);
+  if (changed) renderTree();
+  updateTreeSelection();
+  const row = treeSelectionRow({ model, obj: idx });
   row?.scrollIntoView({ block: 'nearest' });
 }
 
@@ -880,18 +912,54 @@ function descendants(model, idx, out = new Set()) {
 
 function highlightSelection(zoom) {
   const s = state.selection;
-  if (!s) { viewer.clearHighlight(); return; }
+  if (!s) {
+    state.selectionBox = null;
+    viewer.clearHighlight();
+    return;
+  }
+  const cached = state.selectionBox;
+  if (zoom && cached?.model === s.model && cached.obj === s.obj) {
+    if (!cached.box.isEmpty()) viewer.fitTo(cached.box);
+    return;
+  }
   const box = viewer.highlight(s.model, descendants(s.model, s.obj));
+  state.selectionBox = { model: s.model, obj: s.obj, box };
   if (zoom && !box.isEmpty()) viewer.fitTo(box);
 }
 
 function select(sel, { zoom = false, fromTree = false } = {}) {
   state.selection = sel;
+  state.selectionBox = null;
   highlightSelection(zoom);
   renderProps();
   renderStatus();
   if (sel && !fromTree && !$('search').value) revealInTree(sel.model, sel.obj);
-  else renderTree();
+  else updateTreeSelection();
+}
+
+function updateTreeSelection() {
+  for (const row of $('tree').querySelectorAll('.tree-row.selected')) row.classList.remove('selected');
+  const s = state.selection;
+  if (!s) return;
+  const row = treeSelectionRow(s);
+  row?.classList.add('selected');
+}
+
+function treeSelectionRow(selection) {
+  const { model } = selection;
+  let idx = selection.obj;
+  for (;;) {
+    const direct = $('tree').querySelector(`li[data-key="${model.id}:${idx}"] > .tree-row`);
+    if (direct) return direct;
+    if ($('search').value) return null;
+    const object = model.objects[idx];
+    const group = $('tree').querySelector(
+      `li[data-key="${groupKey(model, object.parent >= 0 ? object.parent : 'root', object.type)}"] > .tree-row`,
+    );
+    if (group) return group;
+    if (object.parent < 0) return null;
+    idx = object.parent;
+  }
 }
 
 function renderProps() {
@@ -1168,8 +1236,11 @@ vp.addEventListener('drop', async (e) => {
 const canvas = viewer.renderer.domElement;
 let down = null;
 canvas.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY, button: e.button }; });
-canvas.addEventListener('pointerup', (e) => {
-  if (!down || down.button !== 0 || Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) return;
+canvas.addEventListener('click', (e) => {
+  const start = down;
+  down = null;
+  if (!start || start.button !== 0 || e.detail > 1
+    || Math.hypot(e.clientX - start.x, e.clientY - start.y) > 4) return;
   const hit = viewer.pick(e.clientX, e.clientY);
   if (!hit) { select(null); return; }
   const obj = hit.bucket.triObject[hit.faceIndex];
