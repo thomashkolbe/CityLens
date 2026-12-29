@@ -153,6 +153,16 @@ function readAttributes(el, obj) {
       const refs = f.highReference && f.lowReference
         ? ` (${childText(f.lowReference)} → ${childText(f.highReference)})` : '';
       obj.attributes.push({ name: 'height' + refs, value: `${childText(f.value)}${uom ? ' ' + uom : ''}` });
+    } else if (ln === 'externalReference' || ln === 'externalObject') {
+      // A data type wrapped in the property (CityGML 3.0) or its values inlined in the
+      // property (the 3D City Database exporter, CityGML 2.0).
+      const wrapped = [...c.children].filter((d) => isAttributeDataType(d));
+      if (wrapped.length) for (const d of wrapped) obj.attributeGroups.push(readDataType(d));
+      else {
+        const group = readDataType(c);
+        group.title = ln.charAt(0).toUpperCase() + ln.slice(1);
+        obj.attributeGroups.push(group);
+      }
     } else if (c.children.length && isAttributeDataType(c.firstElementChild)) {
       // CityGML and ADE data types: keep their values, including repeated areas and references.
       for (const d of c.children) if (isAttributeDataType(d)) obj.attributeGroups.push(readDataType(d));

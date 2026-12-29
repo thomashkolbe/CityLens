@@ -252,6 +252,28 @@ test('preserves repeated names, functions, usages, and addresses', () => {
   ]);
 });
 
+test('shows external references inlined in the property (3D City Database / CityGML 2.0)', () => {
+  const model = parse(`<?xml version="1.0" encoding="UTF-8"?>
+<CityModel xmlns:gml="http://www.opengis.net/gml"
+  xmlns="http://www.opengis.net/citygml/2.0"
+  xmlns:bldg="http://www.opengis.net/citygml/building/2.0"
+  xmlns:gen="http://www.opengis.net/citygml/generics/2.0">
+  <cityObjectMember>
+    <bldg:Building gml:id="building-v2">
+      <externalReference>
+        <informationSystem>http://repository.gdi-de.org/schemas/adv/citygml/fdv/art.htm#_9100</informationSystem>
+        <externalObject><name>DEBYvAAAAAAau9FA</name></externalObject>
+      </externalReference>
+    </bldg:Building>
+  </cityObjectMember>
+</CityModel>`);
+  const building = model.objects.find((o) => o.id === 'building-v2');
+  assert.deepEqual(building.attributeGroups.find((g) => g.title === 'ExternalReference')?.attributes, [
+    { name: 'informationSystem', value: 'http://repository.gdi-de.org/schemas/adv/citygml/fdv/art.htm#_9100' },
+    { name: 'externalObject.name', value: 'DEBYvAAAAAAau9FA' },
+  ]);
+});
+
 test('async CityGML parsing reports monotonic progress and returns the parsed model', async () => {
   const previous = globalThis.DOMParser;
   globalThis.DOMParser = new JSDOM('').window.DOMParser;
