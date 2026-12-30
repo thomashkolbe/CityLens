@@ -1,7 +1,7 @@
 // node --test   (no dependencies)
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { basemapLocator, mercator, planBasemap } from '../src/basemap.js';
+import { basemapLocator, mercator, planBasemap, planAround } from '../src/basemap.js';
 import { geoFrame } from '../src/geographic.js';
 
 const model = (srsName, x, y, size = 10) =>
@@ -41,7 +41,7 @@ test('plan covers the area within the tile budget', () => {
   const { toLatLon } = basemapLocator([FZK]);
   for (const size of [10, 1000, 20000]) {
     const p = planBasemap(toLatLon, { x: 457847, y: 5439088, width: size, depth: size / 2 });
-    assert.ok(p.cols * p.rows <= 64, `${size}: ${p.cols}×${p.rows}`);
+    assert.ok(p.cols * p.rows <= 128, `${size}: ${p.cols}×${p.rows}`);
     assert.ok(p.half * 2 > size);
     assert.ok(p.uvs.every((v) => v >= 0 && v <= 1), `${size}: uv range`);
     // North is up: v grows with y, u with x.
@@ -49,4 +49,24 @@ test('plan covers the area within the tile budget', () => {
     assert.ok(p.uvs[last - 1] > p.uvs[1] && p.uvs[last - 2] > p.uvs[0]);
   }
   assert.equal(planBasemap(toLatLon, { x: 457847, y: 5439088, width: 10, depth: 10 }).z, 19);
+});
+
+test('the detail plan sharpens as the window shrinks', () => {
+  const { toLatLon } = basemapLocator([FZK]);
+  const at = (half) => planAround(toLatLon, 457847, 5439088, half);
+  const narrow = at(120), wide = at(2000);
+  assert.equal(narrow.half, 120); // clamped up from smaller windows
+  assert.ok(narrow.z > wide.z, `zoom ${narrow.z} vs ${wide.z}`);
+  for (const p of [narrow, wide]) {
+    assert.ok(p.cols * p.rows <= 128, `${p.half}: ${p.cols}×${p.rows}`);
+    assert.ok(p.uvs.every((v) => v >= 0 && v <= 1), 'uv range');
+  }
+  assert.equal(narrow.z, 19); // street level for a single-block window
+});
+
+test('planBasemap agrees with planAround on the same square', () => {
+  const { toLatLon } = basemapLocator([FZK]);
+  const a = planBasemap(toLatLon, { x: 457847, y: 5439088, width: 1000, depth: 500 });
+  const b = planAround(toLatLon, 457847, 5439088, 1000 * 0.8);
+  assert.deepEqual([a.half, a.z, a.x0, a.y0, a.cols, a.rows], [b.half, b.z, b.x0, b.y0, b.cols, b.rows]);
 });

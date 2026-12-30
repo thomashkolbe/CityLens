@@ -6,7 +6,7 @@ import { icon, fillIcons } from './icons.js';
 import { createNavCube } from './navcube.js';
 import { readZipEntries, archiveTextureSource } from './zip-archive.js';
 import { GML_EXT, IMAGE_EXT, ZIP_EXT, joinPath, dirOf, isAbsoluteUrl } from './file-paths.js';
-import { basemapLocator, planBasemap, loadTiles } from './basemap.js';
+import { basemapLocator, planBasemap, planAround, loadTiles } from './basemap.js';
 import sourcesMd from '/samples/SOURCES.md?raw';
 import apacheLicenseUrl from '/samples/LICENSE-Apache-2.0.txt?url';
 
@@ -32,6 +32,9 @@ fillIcons();
 
 const viewer = new Viewer($('viewport'));
 createNavCube(viewer, $('viewport'));
+
+// The detail map patch follows the camera: re-plan once the orbit has settled.
+viewer.controls.addEventListener('change', () => scheduleDetailPlan());
 
 const state = {
   models: [],
@@ -775,9 +778,16 @@ function relayout(view = 'keep') {
 
 const MAP_TITLE = $('map-toggle').title;
 const MAP_CREDIT = '© OpenStreetMap contributors';
-let basemapJob = null; // { key, cancel, failed }
+let basemapJob = null; // context: { key, cancel, failed }
+let detailJob = null; // detail: { key, cancel, installed }
+let detailTimer = 0;
 
-/** Shows, moves or removes the map to match the switch and the loaded files. Nothing is requested while it is off. */
+/**
+ * Two map patches under the model. The context patch always covers the whole model extent — coarse,
+ * but it is the background wherever the camera goes. The detail patch is a smaller window around the
+ * orbit target whose radius grows with the camera distance, so its zoom climbs as you zoom in, right
+ * up to street level. Together they keep the whole 3D model in view at every zoom.
+ */
 function refreshBasemap(box = viewer.visibleBox()) {
   const locator = state.sideBySide ? { reason: 'Turn off Side by side to see the map' } : basemapLocator(state.models);
   const on = state.basemap && !locator.reason;
@@ -787,26 +797,95 @@ function refreshBasemap(box = viewer.visibleBox()) {
   if (!on) {
     basemapJob?.cancel();
     basemapJob = null;
-    viewer.clearBasemap();
+    detailJob?.cancel();
+    detailJob = null;
+    viewer.clearBasemap('context');
+    viewer.clearBasemap('detail');
     return;
   }
   const x = (box.min.x + box.max.x) / 2, y = (box.min.y + box.max.y) / 2, z = box.min.z - 0.02;
   const area = { x: x + state.origin[0], y: y + state.origin[1], width: box.max.x - box.min.x, depth: box.max.y - box.min.y };
   const key = JSON.stringify([locator.key, area, z]);
-  if (basemapJob?.key === key) return;
-  basemapJob?.cancel();
-  const plan = planBasemap(locator.toLatLon, area);
-  const job = { key, failed: false };
-  basemapJob = job;
+  if (basemapJob?.key !== key) {
+    basemapJob?.cancel();
+    detailJob?.cancel();
+    detailJob = null;
+    viewer.clearBasemap('detail'); // the old patch sat on the previous ground; the next plan replaces it
+    const plan = planBasemap(locator.toLatLon, area);
+    const job = { key, failed: false, groundZ: z };
+    basemapJob = job;
+    const { canvas, cancel } = loadTiles(plan, {
+      onTile: () => viewer.updateBasemap('context'),
+      onDone: (failed) => {
+        job.failed = failed > 0;
+        if (job.failed) renderStatus();
+      },
+    });
+    job.cancel = cancel;
+    viewer.setBasemap('context', plan, canvas, x, y, z);
+  }
+  scheduleDetailPlan();
+}
+
+/**
+ * Plans the detail patch once the camera has been still for a moment, so the orbit settling from a
+ * double-click / fit / pan does not trigger a plan per frame. The context patch is up by then, so the
+ * ground is never left bare.
+ */
+function scheduleDetailPlan() {
+  clearTimeout(detailTimer);
+  detailTimer = setTimeout(() => { detailTimer = 0; planDetail(); }, 350);
+}
+
+/**
+ * The detail patch around the orbit target, re-planned whenever the camera settles. The window is the
+ * part of the ground the camera can see near the target; its radius scales with the camera distance so
+ * the zoom rises as you zoom in. Nothing is planned while zoomed out so far that the detail window
+ * would coarsen to the context zoom anyway, and its centre is rounded to a small cell so panning
+ * within one tile grid does not re-plan.
+ */
+function planDetail() {
+  const locator = basemapLocator(state.models);
+  if (!state.basemap || state.sideBySide || locator.reason || !basemapJob) return;
+  const { target } = viewer.controls;
+  const dist = viewer.camera.position.distanceTo(target);
+  const groundHalf = dist * 0.7;
+  if (groundHalf >= viewer.basemapHalf()) {
+    // Zoomed out so far the context patch is at least as fine: drop the detail patch if one is up.
+    if (detailJob) {
+      detailJob.cancel();
+      detailJob = null;
+      viewer.clearBasemap('detail');
+    }
+    return;
+  }
+  const half = Math.max(120, groundHalf);
+  const cell = Math.max(4, half / 32);
+  const mx = target.x + state.origin[0], my = target.y + state.origin[1];
+  // Round the window and its centre so that sub-metre camera jitter does not re-plan; the tile grid
+  // only changes when the window crosses a tile boundary anyway.
+  const key = JSON.stringify([locator.key, Math.round(half), Math.round(mx / cell) * cell, Math.round(my / cell) * cell]);
+  if (detailJob?.key === key) return;
+  detailJob?.cancel();
+  detailJob = null;
+  const plan = planAround(locator.toLatLon, mx, my, half);
+  const job = { key, installed: false, failed: false };
+  detailJob = job;
+  const z = basemapJob.groundZ + 0.02; // just above the context patch, so it never z-fights it
   const { canvas, cancel } = loadTiles(plan, {
-    onTile: () => viewer.updateBasemap(),
-    onDone: (failed) => {
-      job.failed = failed > 0;
-      if (job.failed) renderStatus();
+    onTile: () => {
+      if (detailJob !== job) return; // superseded; the shared tile images are kept by the cache
+      // Install the patch only once its first tile has landed, so the context patch stays visible
+      // until the sharper one can take over — no blank flash.
+      if (!job.installed) {
+        viewer.setBasemap('detail', plan, canvas, target.x, target.y, z);
+        job.installed = true;
+      }
+      viewer.updateBasemap('detail');
     },
+    onDone: (failed) => { job.failed = failed > 0; },
   });
   job.cancel = cancel;
-  viewer.setBasemap(plan, canvas, x, y, z);
 }
 
 // ---------------------------------------------------------------- panel toggles

@@ -113,7 +113,7 @@ export class Viewer {
   updateFog() {
     const d = this.camera.position.distanceTo(this.controls.target);
     this.scene.fog.near = d;
-    this.scene.fog.far = d + (this.basemap?.half ?? this.gridHalf);
+    this.scene.fog.far = d + (this.basemapHalf() ?? this.gridHalf);
     // fitTo() tightens the frustum to the fitted distance; when the camera moves farther away
     // (zooming out after a double-click into a small object) the far plane must grow with it or
     // the rest of the model and the basemap get clipped. It only grows, so a tight fit keeps its
@@ -609,9 +609,13 @@ export class Viewer {
     this.requestRender();
   }
 
-  /** Puts a map patch (see planBasemap) on the ground in place of the grid, centred on x, y at height z. */
-  setBasemap({ half, positions, uvs, indices }, canvas, x, y, z) {
-    this.clearBasemap();
+  /**
+   * Puts a map patch (see planBasemap) on the ground in place of the grid, centred on x, y at height z.
+   * Layers stack: the 'context' patch covers the model's whole extent (below the grid), the 'detail'
+   * patch sharpens the area around the orbit target and floats 2 cm above the context patch.
+   */
+  setBasemap(name, { half, positions, uvs, indices }, canvas, x, y, z) {
+    this.clearBasemap(name);
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
@@ -625,27 +629,34 @@ export class Viewer {
     mesh.renderOrder = -1;
     mesh.position.set(x, y, z);
     this.scene.add(mesh);
-    this.basemap = { mesh, half };
+    this.basemap ??= {};
+    this.basemap[name] = { mesh, half };
     this.grid.visible = false;
     this.requestRender();
   }
 
-  /** Call after drawing on the map's canvas. */
-  updateBasemap() {
-    if (!this.basemap) return;
-    this.basemap.mesh.material.map.needsUpdate = true;
-    this.requestRender();
+  /** The context patch's half-width, for the fog's far edge. */
+  basemapHalf() { return this.basemap?.context?.half; }
+
+  /** Call after drawing on a map's canvas. */
+  updateBasemap(name) {
+    if (this.basemap?.[name]) {
+      this.basemap[name].mesh.material.map.needsUpdate = true;
+      this.requestRender();
+    }
   }
 
-  clearBasemap() {
-    if (!this.basemap) return;
-    const { mesh } = this.basemap;
-    this.scene.remove(mesh);
-    mesh.geometry.dispose();
-    mesh.material.map.dispose();
-    mesh.material.dispose();
-    this.basemap = null;
-    this.grid.visible = true;
+  clearBasemap(name) {
+    const layer = this.basemap?.[name];
+    if (layer) {
+      this.scene.remove(layer.mesh);
+      layer.mesh.geometry.dispose();
+      layer.mesh.material.map.dispose();
+      layer.mesh.material.dispose();
+      delete this.basemap[name];
+    }
+    if (this.basemap && !Object.keys(this.basemap).length) this.basemap = null;
+    this.grid.visible = !this.basemap;
     this.requestRender();
   }
 
