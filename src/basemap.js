@@ -156,7 +156,9 @@ export function loadTiles({ z, x0, y0, cols, rows }, { onTile, onDone }) {
     for (let c = 0; c < cols; c++) {
       const img = tileImage(z, x0 + c, y0 + r);
       if (img.complete && img.naturalWidth) {
-        settle(img, c, r);
+        // Cached tile, already painted-ready. Defer the callback to the event loop so the caller's
+        // const { canvas, cancel } = loadTiles(...) has finished before onTile / onDone can read it.
+        queueMicrotask(() => settle(img, c, r));
       } else {
         img.onload = () => settle(img, c, r);
         img.onerror = () => { failed++; settle(null, c, r); };
