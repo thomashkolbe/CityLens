@@ -4,6 +4,7 @@
 import earcut from 'earcut';
 import { readAppearances, polygonUVs } from './appearance.js';
 import { geographicAxes, geoFrame } from './geographic.js';
+import { yieldToEventLoop } from './yield.js';
 
 const SURFACE_TAGS = new Set(['Polygon', 'Triangle', 'PolygonPatch', 'Rectangle']);
 const NON_OBJECT_TAGS = new Set([
@@ -657,6 +658,6 @@ export async function parseCityGMLAsync(text, fileName = 'file.gml', options = {
     const step = steps.next();
     if (step.done) return step.value;
     options.onProgress?.(step.value);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await yieldToEventLoop();
   }
 }

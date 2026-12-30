@@ -1,6 +1,7 @@
 // Texture atlases: city models often give every wall its own small photo (Helsinki's Kalasatama model has ~48k).
 // One texture and draw call per photo would crawl, so photos that are mapped inside their own bounds are packed onto a
 // few large canvases ("pages") and each surface's texture coordinates are moved into its photo's spot on the page.
+import { yieldToEventLoop } from './yield.js';
 
 const PAD = 2; // pixels around each photo, filled with its stretched edges so filtering doesn't pull in a neighbour
 const PAGE_BUDGET = 4; // pages' worth of pixels before photos are scaled down to fit
@@ -47,7 +48,7 @@ export async function packAtlas(bitmaps, size, onProgress = () => {}) {
     shelf = Math.max(shelf, h);
     if ((i + 1) % 32 === 0 || i + 1 === items.length) {
       onProgress((i + 1) / items.length);
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await yieldToEventLoop();
     }
   }
   return { pages, tiles };
