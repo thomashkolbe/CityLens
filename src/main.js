@@ -376,28 +376,56 @@ async function droppedFiles(dt) {
   return out;
 }
 
+// The bar eases toward the reported progress instead of snapping, so a catch-up after the window
+// was hidden (work kept moving, painting didn't) reads as a smooth glide instead of big jumps.
+let loadingTarget = null, loadingShown = 0, loadingRaf = 0, loadingLabel = '';
+function paintLoadingValue(p) {
+  const value = Math.round(p * 100);
+  const track = $('loading-progress');
+  track.setAttribute('aria-valuenow', String(value));
+  track.setAttribute('aria-valuetext', `${value}%`);
+  $('loading-progress-fill').style.width = `${value}%`;
+  $('loading-percent').textContent = `${value}%`;
+}
+function loadingStep() {
+  loadingRaf = 0;
+  if (document.hidden || loadingTarget == null) return;
+  const gap = loadingTarget * 100 - loadingShown;
+  if (Math.abs(gap) < 0.6) {
+    loadingShown = loadingTarget * 100;
+    paintLoadingValue(loadingTarget);
+    return;
+  }
+  loadingShown += gap * 0.1;
+  paintLoadingValue(loadingShown / 100);
+  loadingRaf = requestAnimationFrame(loadingStep);
+}
+// A hidden tab never gets frames, so the glide resumes the moment it is visible again.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && loadingTarget != null && !loadingRaf) loadingRaf = requestAnimationFrame(loadingStep);
+});
 function showLoading(text, progress = null) {
   $('loading-text').textContent = text;
   const track = $('loading-progress');
-  const fill = $('loading-progress-fill');
-  const percent = $('loading-percent');
+  const phase = progress == null || progress <= 0.05; // a new phase starts with an indeterminate bar or a 0%
+  if (phase && text !== loadingLabel) { loadingLabel = text; loadingShown = 0; }
   if (progress == null) {
+    loadingTarget = null;
     track.classList.add('indeterminate');
     track.removeAttribute('aria-valuenow');
     track.removeAttribute('aria-valuetext');
-    fill.style.width = '35%';
-    percent.textContent = '';
+    $('loading-progress-fill').style.width = '35%';
+    $('loading-percent').textContent = '';
   } else {
-    const value = Math.round(Math.max(0, Math.min(progress, 1)) * 100);
+    loadingTarget = Math.max(0, Math.min(progress, 1));
+    if (loadingTarget * 100 <= loadingShown) loadingShown = loadingTarget * 100; // never run backwards
     track.classList.remove('indeterminate');
-    track.setAttribute('aria-valuenow', String(value));
-    track.setAttribute('aria-valuetext', `${value}%`);
-    fill.style.width = `${value}%`;
-    percent.textContent = `${value}%`;
   }
+  paintLoadingValue(loadingShown / 100);
+  if (loadingTarget != null && !loadingRaf) loadingRaf = requestAnimationFrame(loadingStep);
   $('loading').hidden = false;
 }
-function hideLoading() { $('loading').hidden = true; }
+function hideLoading() { $('loading').hidden = true; if (loadingRaf) cancelAnimationFrame(loadingRaf); loadingRaf = 0; }
 
 function removeModel(model) {
   viewer.removeModel(model);
