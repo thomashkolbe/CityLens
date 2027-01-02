@@ -39,6 +39,34 @@ Shortcuts: `F` zoom to selection · `Esc` clear · `Home` fit · `X` X-ray · `E
 or a year, EN 17037 and DIN 5034-1 checks, solar gain and the daylight factor. Open it from the viewer's start screen
 (*Sunlight in the FZK-Haus*) or at <http://localhost:5173/solar.html>. Its *Methods* window explains the calculations and their limits.
 
+## Docker
+CityLens is a fully client-side static site: files are parsed in the browser and nothing is uploaded. So the container
+just runs a small `nginx` serving the built `dist/`. The build itself happens in a multi-stage `Dockerfile` — Node is
+used only for the build stage and is not part of the running image.
+
+### Building
+```
+docker build -t citylens .
+```
+This installs the (development) dependencies with `npm ci`, builds the site with Vite into `dist/`, and copies just the
+built files into an `nginx:alpine` runtime image. No network access or external services are needed at run time.
+
+### Running
+```
+docker run --rm -p 8080:80 citylens
+```
+Then open <http://localhost:8080>. The three pages (`/`, `/solar.html`, `/guide.html`) are all served from one image;
+`solar.html` and `guide.html` use the same relative paths as the site, so they work from any mount point.
+
+### Notes
+- The host port (`8080` in the example) is arbitrary; the container always listens on port `80`.
+- `nginx` is configured to gzip compressible responses, cache fingerprinted files under `/assets/` permanently, and
+  revalidate the HTML entry pages so updates are picked up.
+- The image is a plain build: it does not set `SITE_URL` or `CF_BEACON_TOKEN`, so the canonical/social/schema.org
+  extras and the optional visitor counts are not included (see *Publishing* for how to add them).
+- The demo files under `samples/` (including the larger FZK-Haus model) are bundled into the image, so the start-screen
+  samples load out of the box.
+
 ## Publishing
 - Every push to `main` builds the site and publishes it on GitHub Pages (`.github/workflows/deploy.yml`; Settings →
   Pages → Source: *GitHub Actions*). Node `^20.19.0 || >=22.12.0`.

@@ -1,0 +1,17 @@
+# Keep the build context small. The source is small, but a couple of directories
+# must NOT be excluded because they are bundled into the site at build time:
+#   - samples/  (the bundled demo files, imported via import.meta.glob / ?url)
+#   - public/   (favicon, icons, the Google site-verification file)
+# So only exclude build outputs, dependencies and local/development artifacts.
+node_modules
+dist
+.git
+.github
+.claude
+notes
+videos
+GMLs
+*.log
+.dockerignore
+README.md
+LICENSE
