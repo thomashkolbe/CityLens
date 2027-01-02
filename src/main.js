@@ -250,7 +250,8 @@ async function loadText(text, fileName, source = { kind: 'file', path: fileName 
     model.source = source;
     model.visible = true;
     model.parseMs = performance.now() - t0;
-    if (!model.polygons.length) throw new Error('No polygon geometry found in this file.');
+    if (!model.polygons.length && !model.buckets.some((b) => b.lineCount > 0))
+      throw new Error('No polygon or curve geometry found in this file.');
 
     if (!state.origin) {
       const b = model.bbox;
@@ -1229,6 +1230,7 @@ function renderProps() {
     o.parent >= 0 && ['Parent', link(o.parent)],
     ['LODs', [...o.lods].sort().map((l) => LOD_LABELS[l] || l).join(', ') || '–'],
     ['Polygons', `${o.polygonCount} own · ${o.polygonCount + (o.descendantPolygons || 0)} total`],
+    o.lineCount > 0 && ['Lines', `${o.lineCount} own`],
     o.children.length && ['Children', String(o.children.length)],
   ].filter(Boolean);
   div.append(table('General', rows));
@@ -1289,6 +1291,7 @@ function renderOverview(div) {
       ['CRS', m.geo ? `${m.srsName} (latitude / longitude, drawn in metres)` : m.srsName || 'not stated'],
       ['Objects', m.objects.length.toLocaleString()],
       ['Polygons', m.polygons.length.toLocaleString()],
+      (() => { const lc = m.buckets.reduce((s, b) => s + b.lineCount, 0); return lc ? ['Lines', lc.toLocaleString()] : null; })(),
       ['LODs', lods.join(', ') || '–'],
       ['Extent', `${(b.max.x - b.min.x).toFixed(1)} × ${(b.max.y - b.min.y).toFixed(1)} × ${(b.max.z - b.min.z).toFixed(1)} m`],
       m.storeys.length && ['Storeys', String(m.storeys.length)],
@@ -1482,8 +1485,8 @@ canvas.addEventListener('click', (e) => {
     || Math.hypot(e.clientX - start.x, e.clientY - start.y) > 4) return;
   const hit = viewer.pick(e.clientX, e.clientY);
   if (!hit) { select(null); return; }
-  const obj = hit.bucket.triObject[hit.faceIndex];
-  const poly = hit.bucket.triPolygon[hit.faceIndex];
+  const obj = hit.isCurve ? hit.bucket.lineObject[hit.lineIndex] : hit.bucket.triObject[hit.faceIndex];
+  const poly = hit.isCurve ? null : hit.bucket.triPolygon[hit.faceIndex];
   if (obj < 0) return;
   select({ model: hit.model, obj, poly, point: hit.point.clone() });
 });

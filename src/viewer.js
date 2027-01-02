@@ -3,6 +3,9 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { acceleratedRaycast } from 'three-mesh-bvh';
 import { GenerateMeshBVHWorker } from 'three-mesh-bvh/worker';
+import { LineSegments2 } from 'three/addons/lines/LineSegments2.js';
+import { LineSegmentsGeometry } from 'three/addons/lines/LineSegmentsGeometry.js';
+import { LineMaterial } from 'three/addons/lines/LineMaterial.js';
 import { styleFor } from './colors.js';
 import { packAtlas } from './atlas.js';
 import { indexTrianglesByObject } from './selection-index.js';
@@ -131,6 +134,8 @@ export class Viewer {
     this.renderer.setSize(w, h);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    const size = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+    for (const model of this.models) for (const { lineMaterial } of model.meshes) if (lineMaterial) lineMaterial.resolution.copy(size);
     this.requestRender();
   }
 
@@ -412,11 +417,21 @@ export class Viewer {
     m.needsUpdate = true;
   }
 
+  updateLineMaterialState(lineMaterial) {
+    if (!lineMaterial) return;
+    lineMaterial.clippingPlanes = this.planesFor(lineMaterial.userData?.model ?? null);
+    // X-ray dims the curves a little too (they have no alpha channel to exploit beyond opacity).
+    lineMaterial.opacity = this.xray ? 0.3 : 1;
+    lineMaterial.transparent = this.xray;
+    lineMaterial.needsUpdate = true;
+  }
+
   refreshClipping() {
     for (const m of this.materials.values()) this.applyMaterialState(m);
     for (const model of this.models) {
       model.edgeMaterial.clippingPlanes = this.planesFor(model);
       model.edgeMaterial.needsUpdate = true;
+      for (const { lineMaterial } of model.meshes) this.updateLineMaterialState(lineMaterial);
     }
     for (const c of this.highlightGroup.children) {
       c.material.clippingPlanes = this.planesFor(c.userData.model);
@@ -494,6 +509,36 @@ export class Viewer {
       const lines = new THREE.LineSegments(lgeom, model.edgeMaterial);
       lines.visible = this.showEdges;
 
+      let lineMesh = null, lineMaterial = null;
+      if (b.lines.length) {
+        const lp = new Float32Array(b.lines.length);
+        for (let i = 0; i < lp.length; i += 3) {
+          lp[i] = b.lines[i] - origin[0];
+          lp[i + 1] = b.lines[i + 1] - origin[1];
+          lp[i + 2] = b.lines[i + 2] - origin[2];
+        }
+        const cgeom = new LineSegmentsGeometry();
+        cgeom.setPositions(lp);
+        cgeom.computeBoundingBox();
+        cgeom.computeBoundingSphere();
+        const st = styleFor(b.category);
+        lineMaterial = new LineMaterial({
+          color: new THREE.Color(st.color),
+          worldUnits: true,
+          // Scaled to the scene so the curves read at city scale without overpowering the model.
+          linewidth: Math.max(0.25, Math.hypot(
+            (cgeom.boundingBox.max.x - cgeom.boundingBox.min.x) * 0.001,
+            (cgeom.boundingBox.max.y - cgeom.boundingBox.min.y) * 0.001,
+            (cgeom.boundingBox.max.z - cgeom.boundingBox.min.z) * 0.001)),
+          fog: false,
+        });
+        lineMaterial.userData = { model };
+        lineMaterial.resolution.copy(this.renderer.getDrawingBufferSize(new THREE.Vector2()));
+        lineMesh = new LineSegments2(cgeom, lineMaterial);
+        lineMesh.computeLineDistances();
+        group.add(lineMesh);
+      }
+
       // Positions are kept on the mesh; drop the large JS arrays.
       b.triObject = Int32Array.from(b.triObject);
       b.triPolygon = Int32Array.from(b.triPolygon);
@@ -501,9 +546,11 @@ export class Viewer {
       b.positions = null;
       b.normals = null;
       b.edges = null;
+      b.lines = null;
+      b.lineObject = Int32Array.from(b.lineObject);
 
       group.add(mesh, lines);
-      model.meshes.push({ mesh, lines, bucket: b, pickMesh });
+      model.meshes.push({ mesh, lines, bucket: b, pickMesh, lineMesh, lineMaterial });
     }
     this.scene.add(group);
     this.models.push(model);
@@ -513,10 +560,12 @@ export class Viewer {
   removeModel(model) {
     this.scene.remove(model.group);
     model.disposed = true;
-    for (const { mesh, lines, pickMesh } of model.meshes) {
+    for (const { mesh, lines, pickMesh, lineMesh, lineMaterial } of model.meshes) {
       mesh.geometry.dispose();
       lines.geometry.dispose();
       pickMesh.geometry.dispose();
+      if (lineMesh) lineMesh.geometry.dispose();
+      if (lineMaterial) lineMaterial.dispose();
     }
     for (const [key, m] of this.materials) {
       if (m.userData.model === model) { m.dispose(); this.materials.delete(key); }
@@ -531,10 +580,11 @@ export class Viewer {
   /** visibleFn(model, bucket) → boolean */
   updateVisibility(visibleFn) {
     for (const model of this.models) {
-      for (const { mesh, lines, bucket } of model.meshes) {
+      for (const { mesh, lines, bucket, lineMesh } of model.meshes) {
         const v = visibleFn(model, bucket);
         mesh.visible = v;
         lines.visible = v && this.showEdges;
+        if (lineMesh) lineMesh.visible = v;
       }
     }
     this.requestRender();
@@ -550,6 +600,7 @@ export class Viewer {
     this.xray = on;
     for (const model of this.models) model.edgeMaterial.opacity = on ? 0.2 : 0.35;
     for (const m of this.materials.values()) this.applyMaterialState(m);
+    for (const model of this.models) for (const { lineMaterial } of model.meshes) this.updateLineMaterialState(lineMaterial);
     this.requestRender();
   }
 
@@ -568,7 +619,10 @@ export class Viewer {
   /** Local (origin-relative, unshifted) bounding box of all of a model's geometry. */
   modelLocalBox(model) {
     const box = new THREE.Box3();
-    for (const { mesh } of model.meshes) box.union(mesh.geometry.boundingBox);
+    for (const { mesh, lineMesh } of model.meshes) {
+      box.union(mesh.geometry.boundingBox);
+      if (lineMesh) box.union(lineMesh.geometry.boundingBox);
+    }
     return box;
   }
 
@@ -718,23 +772,44 @@ export class Viewer {
       -((clientY - rect.top) / rect.height) * 2 + 1,
     );
     this.raycaster.setFromCamera(ndc, this.camera);
+    const diag = this.visibleBox();
+    let threshold = 1;
+    if (diag && !diag.isEmpty()) threshold = Math.max(
+      diag.max.x - diag.min.x, diag.max.y - diag.min.y, diag.max.z - diag.min.z) * 0.004;
+    this.raycaster.params.Line2 = { threshold };
     const candidates = [];
     for (const model of this.models) {
       if (!model.group.visible) continue;
       this.raycaster.firstHitOnly = !this.clipEnabled && !model.band;
-      for (const { mesh, pickMesh, bucket } of model.meshes) {
-        if (!mesh.visible) continue;
-        mesh.updateWorldMatrix(true, false);
-        pickMesh.matrixWorld.copy(mesh.matrixWorld);
-        const hits = [];
-        pickMesh.raycast(this.raycaster, hits);
-        let nearest = null;
-        for (const h of hits) {
-          if (this.clipEnabled && h.point.z > this.clipPlane.constant) continue;
-          if (model.band && (h.point.z < model.band.bottom || h.point.z > model.band.top)) continue;
-          if (!nearest || h.distance < nearest.distance) nearest = h;
+      for (const { mesh, pickMesh, bucket, lineMesh } of model.meshes) {
+        if (!mesh.visible && !(lineMesh && lineMesh.visible)) continue;
+        if (mesh.visible) {
+          mesh.updateWorldMatrix(true, false);
+          pickMesh.matrixWorld.copy(mesh.matrixWorld);
+          const hits = [];
+          pickMesh.raycast(this.raycaster, hits);
+          let nearest = null;
+          for (const h of hits) {
+            if (this.clipEnabled && h.point.z > this.clipPlane.constant) continue;
+            if (model.band && (h.point.z < model.band.bottom || h.point.z > model.band.top)) continue;
+            if (!nearest || h.distance < nearest.distance) nearest = h;
+          }
+          if (nearest) candidates.push({ model, bucket, hit: nearest });
         }
-        if (nearest) candidates.push({ model, bucket, hit: nearest });
+        if (lineMesh && lineMesh.visible) {
+          this.raycaster.firstHitOnly = false;
+          const hits = [];
+          lineMesh.updateWorldMatrix(true, false);
+          lineMesh.raycast(this.raycaster, hits);
+          let nearest = null;
+          for (const h of hits) {
+            if (this.clipEnabled && h.point.z > this.clipPlane.constant) continue;
+            if (model.band && (h.point.z < model.band.bottom || h.point.z > model.band.top)) continue;
+            if (!nearest || h.distance < nearest.distance) nearest = h;
+          }
+          // LineSegments2 reports the segment index as faceIndex.
+          if (nearest) candidates.push({ model, bucket, hit: nearest, isCurve: true, lineIndex: nearest.faceIndex });
+        }
       }
     }
     candidates.sort((a, b) => a.hit.distance - b.hit.distance);
@@ -745,6 +820,8 @@ export class Viewer {
       model: candidate.model,
       bucket: candidate.bucket,
       faceIndex: candidate.hit.faceIndex,
+      isCurve: candidate.isCurve || false,
+      lineIndex: candidate.lineIndex,
       point: candidate.hit.point.clone().sub(candidate.model.group.position),
     };
   }
@@ -775,41 +852,81 @@ export class Viewer {
         triangleCount++;
       }
     }
-    if (!triangleCount) { this.requestRender(); return box; }
-    const positions = new Float32Array(triangleCount * 9);
-    let offset = 0;
+    let lineCount = 0;
     for (const object of objectSet) {
-      if (object < 0 || object + 1 >= offsets.length) continue;
-      for (let i = offsets[object]; i < offsets[object + 1]; i++) {
-        const mesh = model.meshes[buckets[i]].mesh;
-        if (!includeHidden && !mesh.visible) continue;
-        const src = mesh.geometry.attributes.position.array;
-        const start = triangles[i] * 9;
-        for (let k = 0; k < 9; k++) positions[offset++] = src[start + k];
+      if (object < 0) continue;
+      for (const entry of model.meshes) {
+        const { lineMesh, bucket } = entry;
+        if (!lineMesh) continue;
+        if (!includeHidden && !lineMesh.visible) continue;
+        for (let i = 0; i < bucket.lineObject.length; i++) if (bucket.lineObject[i] === object) lineCount++;
       }
     }
-    const geom = new THREE.BufferGeometry();
-    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geom.computeBoundingBox();
-    box.copy(geom.boundingBox);
-    const mat = new THREE.MeshBasicMaterial({
-      color: 0xe040fb, // matches --sel; no semantic class colour is magenta
-      transparent: true,
-      opacity: 0.55,
-      side: THREE.DoubleSide,
-      depthTest: !this.xray,
-      depthWrite: false,
-      fog: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
-      clippingPlanes: this.planesFor(model),
-    });
-    const mesh = new THREE.Mesh(geom, mat);
-    mesh.userData.model = model;
-    mesh.renderOrder = 10;
-    mesh.position.copy(model.group.position);
-    this.highlightGroup.add(mesh);
+    if (!triangleCount && !lineCount) { this.requestRender(); return box; }
+    if (triangleCount) {
+      const positions = new Float32Array(triangleCount * 9);
+      let offset = 0;
+      for (const object of objectSet) {
+        if (object < 0 || object + 1 >= offsets.length) continue;
+        for (let i = offsets[object]; i < offsets[object + 1]; i++) {
+          const mesh = model.meshes[buckets[i]].mesh;
+          if (!includeHidden && !mesh.visible) continue;
+          const src = mesh.geometry.attributes.position.array;
+          const start = triangles[i] * 9;
+          for (let k = 0; k < 9; k++) positions[offset++] = src[start + k];
+        }
+      }
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geom.computeBoundingBox();
+      box.copy(geom.boundingBox);
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xe040fb, // matches --sel; no semantic class colour is magenta
+        transparent: true,
+        opacity: 0.55,
+        side: THREE.DoubleSide,
+        depthTest: !this.xray,
+        depthWrite: false,
+        fog: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+        clippingPlanes: this.planesFor(model),
+      });
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.userData.model = model;
+      mesh.renderOrder = 10;
+      mesh.position.copy(model.group.position);
+      this.highlightGroup.add(mesh);
+    }
+    if (lineCount) {
+      const lpos = new Float32Array(lineCount * 6);
+      let off = 0;
+      for (const object of objectSet) {
+        if (object < 0) continue;
+        for (const entry of model.meshes) {
+          const { lineMesh, bucket } = entry;
+          if (!lineMesh || (!includeHidden && !lineMesh.visible)) continue;
+          const src = lineMesh.geometry.attributes.instanceStart.array;
+          for (let i = 0; i < bucket.lineObject.length; i++) {
+            if (bucket.lineObject[i] !== object) continue;
+            const s = i * 6;
+            for (let k = 0; k < 6; k++) lpos[off + k] = src[s + k];
+          }
+        }
+      }
+      const lg = new THREE.BufferGeometry();
+      lg.setAttribute('position', new THREE.BufferAttribute(lpos, 3));
+      const lmat = new THREE.LineBasicMaterial({ color: 0xe040fb, transparent: true, opacity: 0.9, fog: false });
+      lmat.clippingPlanes = this.planesFor(model);
+      const lline = new THREE.LineSegments(lg, lmat);
+      lline.userData.model = model;
+      lline.renderOrder = 10;
+      lline.position.copy(model.group.position);
+      this.highlightGroup.add(lline);
+      // Line-only selection: the box is still local; the return below translates it once.
+      if (!triangleCount) box.setFromBufferAttribute(lg.attributes.position);
+    }
     this.requestRender();
     return box.translate(model.group.position);
   }

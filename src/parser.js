@@ -7,6 +7,7 @@ import { geographicAxes, geoFrame } from './geographic.js';
 import { yieldToEventLoop } from './yield.js';
 
 const SURFACE_TAGS = new Set(['Polygon', 'Triangle', 'PolygonPatch', 'Rectangle']);
+const CURVE_TAGS = new Set(['LineString', 'Curve', 'CompositeCurve']);
 const NON_OBJECT_TAGS = new Set([
   'CityModel', 'Address', 'ImplicitGeometry', 'ExternalReference', 'ExternalObject',
   'Appearance', 'Envelope',
@@ -287,6 +288,38 @@ function readRing(ringEl) {
   return pts.length >= 9 ? pts : null;
 }
 
+/** Flat xyz points of any element carrying GML3 positional data (no closing-point removal). */
+function readCurvePoints(el) {
+  const pts = [];
+  for (const c of el.children) {
+    const ln = c.localName;
+    if (ln === 'posList') {
+      const dim = srsDimOf(c, 3);
+      const nums = childText(c).split(/\s+/).map(Number);
+      for (let i = 0; i + dim - 1 < nums.length; i += dim) {
+        pts.push(nums[i], nums[i + 1], dim >= 3 ? nums[i + 2] : 0);
+      }
+    } else if (ln === 'pos') {
+      const nums = childText(c).split(/\s+/).map(Number);
+      pts.push(nums[0], nums[1], nums.length > 2 ? nums[2] : 0);
+    } else if (ln === 'coordinates') {
+      // GML 2 style: "x,y,z x,y,z"
+      for (const tuple of childText(c).split(/\s+/)) {
+        const n = tuple.split(',').map(Number);
+        if (n.length >= 2) pts.push(n[0], n[1], n.length > 2 ? n[2] : 0);
+      }
+    } else if (ln === 'pointProperty' || ln === 'pointRep') {
+      const pos = c.getElementsByTagNameNS('*', 'pos')[0];
+      if (pos) {
+        const nums = childText(pos).split(/\s+/).map(Number);
+        pts.push(nums[0], nums[1], nums.length > 2 ? nums[2] : 0);
+      }
+    }
+  }
+  for (let i = 0; i < pts.length; i++) if (!Number.isFinite(pts[i])) return null;
+  return pts.length >= 6 ? pts : null;
+}
+
 function ringOf(boundaryEl) {
   if (!boundaryEl) return null;
   for (const c of boundaryEl.children) if (c.localName === 'LinearRing') return c;
@@ -361,6 +394,9 @@ class Bucket {
     this.triObject = [];   // per triangle: object index
     this.triPolygon = [];  // per triangle: polygon index
     this.edges = [];       // line segment endpoints (absolute)
+    this.lines = [];        // curve segments (absolute): [ax, ay, az, bx, by, bz, ...]
+    this.lineObject = [];   // per segment: object index
+    this.lineCount = 0;
     this.polygonCount = 0;
     // Per appearance theme (by index), only once a polygon here has one: { sd: per triangle surface-data index
     // or -1, uv: per vertex u, v }. Triangles added before then are back-filled as untextured.
@@ -503,6 +539,32 @@ function* parseCityGMLSteps(text, fileName = 'file.gml', options = {}) {
     }
   }
 
+  function addCurve(el, ctx) {
+    const pts = readCurvePoints(el);
+    if (!pts) return;
+    if (ctx.xf) applyTransform(pts, ctx.xf);
+    if (geo) toLocal(pts);
+    const obj = ctx.obj >= 0 ? objects[ctx.obj] : null;
+    const category = obj ? obj.type : 'Unknown';
+    const lod = ctx.lod ?? (ctx.groupGeom ? 'G' : '?');
+    const b = bucketFor(lod, category);
+    if (!srsName) srsName = el.getAttribute('srsName') || null;
+    const added = (pts.length / 3) - 1;
+    for (let i = 0; i + 6 < pts.length; i += 3) {
+      const j = i + 3;
+      b.lines.push(pts[i], pts[i + 1], pts[i + 2], pts[j], pts[j + 1], pts[j + 2]);
+      b.lineObject.push(ctx.obj);
+    }
+    b.lineCount += added;
+    if (obj) { obj.lods.add(lod); obj.lineCount += added; }
+    for (let i = 0; i < pts.length; i += 3) {
+      const x = pts[i], y = pts[i + 1], z = pts[i + 2];
+      if (x < bbox.min[0]) bbox.min[0] = x; if (x > bbox.max[0]) bbox.max[0] = x;
+      if (y < bbox.min[1]) bbox.min[1] = y; if (y > bbox.max[1]) bbox.max[1] = y;
+      if (z < bbox.min[2]) bbox.min[2] = z; if (z > bbox.max[2]) bbox.max[2] = z;
+    }
+  }
+
   /** Records, per theme, the texture or material of a polygon's triangles and their texture coordinates. */
   function addAppearance(b, pid, ctx, rings, ringIds, tris) {
     const ids = [pid, ...(ctx.tgt || [])];
@@ -560,6 +622,10 @@ function* parseCityGMLSteps(text, fileName = 'file.gml', options = {}) {
       addPolygon(el, ctx);
       return;
     }
+    if (isGml(el) && CURVE_TAGS.has(ln)) {
+      addCurve(el, ctx);
+      return;
+    }
     // Surfaces that an appearance targets: the polygons inside them take its texture or material.
     if (appearance && isGml(el)) {
       const id = gmlId(el);
@@ -586,6 +652,7 @@ function* parseCityGMLSteps(text, fileName = 'file.gml', options = {}) {
         children: [],
         lods: new Set(),
         polygonCount: 0,
+        lineCount: 0,
       };
       readAttributes(el, obj);
       objects.push(obj);
